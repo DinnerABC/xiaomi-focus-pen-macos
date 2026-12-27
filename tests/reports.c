@@ -10,6 +10,13 @@ int main(void) {
     assert(penAccessMissing(1,0,0,0)==PenListen);
     assert(penAccessMissing(1,1,1,0)==PenPost);
     assert(penAccessMissing(1,1,1,1)==0);
+    for (unsigned mode=0; mode<4; ++mode) {
+        unsigned required=penRequired(mode&1,mode&2);
+        assert(required==(mode==0 ? 4u : mode==1 ? 5u : 7u));
+        for (unsigned granted=0; granted<8; ++granted)
+            assert(penMissing(required,granted&4,granted&1,granted&2)==(required & ~granted));
+    }
+    puts("PASS Bluetooth, input and posting permissions across 32 combinations");
     unsigned pending=PenPost;
     assert(penNeedsRefresh(&pending,PenPost));
     assert(!penNeedsRefresh(&pending,PenPost));

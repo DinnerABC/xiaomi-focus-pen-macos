@@ -92,9 +92,10 @@ static NSDictionary *validatedPressureSnapshot(id raw,uint64_t now) {
 #include "../include/PenAccess.h"
 
 static unsigned missingPenAccess(void) {
-    return penAccessMissing(penInput.localPressure,penInput.localKeys,
-        !(penInput.localPressure || penInput.localKeys) || CGPreflightListenEventAccess(),
-        !penInput.localKeys || CGPreflightPostEventAccess());
+    unsigned required=penRequired(penInput.localPressure,penInput.localKeys);
+    return penMissing(required,CBManager.authorization==CBManagerAuthorizationAllowedAlways,
+        !(required & PenListen) || CGPreflightListenEventAccess(),
+        !(required & PenPost) || CGPreflightPostEventAccess());
 }
 
 static NSDictionary *pressureSnapshot(void) {
@@ -144,6 +145,8 @@ static NSStackView *panelStack(NSArray<NSView *> *views) {
     stack.spacing=14;stack.edgeInsets=NSEdgeInsetsMake(22,22,22,22);
     return stack;
 }
+#include "PenAccessPane.h"
+
 static PenConnectionInput connectionInput(NSDictionary *d) {
     PenConnectionInput in = {0};
     const uint32_t required = 3u;
@@ -324,7 +327,9 @@ static int instanceLock(void) {
     NSStatusItem *item;
     NSMenuItem *stateRow, *batteryRow, *placementRow;
     NSWindow *controlWindow;
-    NSButton *accessButton;
+    PenAccessPane *accessPane;
+    NSStackView *bottomActions;
+    BOOL penConnected;
     unsigned pendingAccess;
     BOOL reopening;
     NSTextField *connectionDetail,*serviceDetail,*batteryDetail,*placementDetail,*pressureValue,*buttonDetail;
@@ -437,8 +442,13 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     NSString *iconPath=[[NSBundle mainBundle] pathForResource:@"AppIcon" ofType:@"icns"];
     icon.image=iconPath?[[NSImage alloc] initWithContentsOfFile:iconPath]:[NSImage imageNamed:NSImageNameApplicationIcon];
     [icon.widthAnchor constraintEqualToConstant:64].active=YES;[icon.heightAnchor constraintEqualToConstant:64].active=YES;
-    NSStackView *heading=[NSStackView stackViewWithViews:@[icon,panelStack(@[panelLabel(@"Xiaomi Pen",25,YES),panelLabel(@"焦点触控笔 · macOS",13,NO)])]];
+    NSStackView *titleBlock=panelStack(@[panelLabel(@"Xiaomi Pen",25,YES),panelLabel(@"小米焦点触控笔助手",13,NO)]);
+    titleBlock.edgeInsets=NSEdgeInsetsMake(0,0,0,0);titleBlock.spacing=4;
+    NSStackView *heading=[NSStackView stackViewWithViews:@[[NSView new],icon,titleBlock,[NSView new]]];
+    [heading.widthAnchor constraintEqualToConstant:606].active=YES;
+    [heading.arrangedSubviews.firstObject.widthAnchor constraintEqualToAnchor:heading.arrangedSubviews.lastObject.widthAnchor].active=YES;
     heading.spacing=10;
+    heading.alignment=NSLayoutAttributeCenterY;
     connectionDetail=panelLabel(@"正在读取设备状态",16,YES);
     serviceDetail=panelLabel(@"正在读取笔压服务",13,NO);
     batteryDetail=panelLabel(@"电量未知",13,NO);placementDetail=panelLabel(@"磁吸状态未知",13,NO);
@@ -506,16 +516,14 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
         keyLine(@"侧键 B（靠近笔尾）",keyActionB),
         keyLine(@"焦点键（顶部圆点）",keyActionFocus)]];
     keyList.orientation=NSUserInterfaceLayoutOrientationVertical;keyList.alignment=NSLayoutAttributeLeading;keyList.spacing=8;
-    motionDetail=panelLabel(penInput.localKeys?@"应用运行时生效。授权后返回这里，应用会重新检查。":motionAvailable?@"已保存的配置；松开按键后生效，无需辅助功能权限。":@"当前内核不支持，请安装配套版本。",12,NO);
-    accessButton=[NSButton buttonWithTitle:@"检查权限" target:self action:@selector(requestPenAccess:)];
-    NSStackView *permissions=[NSStackView stackViewWithViews:@[accessButton,
-        [NSButton buttonWithTitle:@"重新载入权限" target:self action:@selector(reopenForAccess:)]]];
+    motionDetail=panelLabel(penInput.localKeys?@"应用运行时生效。可在「权限设置」检查授权。":motionAvailable?@"已保存的配置；松开按键后生效，无需辅助功能权限。":@"当前内核不支持，请安装配套版本。",12,NO);
+    accessPane=[[PenAccessPane alloc] initWithOwner:self];
     NSView *controls=panelStack(@[speedDetail,scrollSpeed,
         panelLabel(@"左半段 0～1 精调；右半段 1～50；0 关闭滚动，最小步进 0.01。",12,NO),
         speedRow,panelLabel(@"按键功能（三键均支持独立自选）",14,YES),keyList,motionDetail,
-        (penInput.localKeys || penInput.localPressure) ? permissions : panelLabel(@"快捷按键由内核原生 HID 发出，离屏空中按压也可直接触发截屏、撤销、搜索等操作。",12,NO)]);
+        panelLabel(@"焦点键双功能模式下，短按左击，按住 320 毫秒后移动光标。",12,NO)]);
     NSView *about=panelStack(@[
-        panelLabel(@"Xiaomi Pen 0.7",18,YES),
+        panelLabel(@"Xiaomi Pen 0.8",18,YES),
         panelLabel(@"@UniXnu · @DinnerABC",14,YES),
         panelLabel(@"适用于 Xiaomi Pad 6S Pro 的 macOS 焦点触控笔工具。",14,NO),
         panelLabel(@"连接与磁吸信息来自系统设备状态。应用可通过 HID 读取笔压和三键，按键映射需要系统授权。",13,NO),
@@ -524,23 +532,29 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
         [NSButton buttonWithTitle:@"查看来源与许可证" target:self action:@selector(about:)]]);
     NSTabView *tabs=[[NSTabView alloc] initWithFrame:NSMakeRect(0,0,606,360)];controlTabs=tabs;
     tabs.tabViewType=NSNoTabsNoBorder;
-    for(NSArray *entry in @[@[@"设备",status],@[@"操作与按键",controls],@[@"关于",about]]) {
+    for(NSArray *entry in @[@[@"设备",status],@[@"操作与按键",controls],@[@"权限设置",accessPane],@[@"关于",about]]) {
         NSTabViewItem *tab=[[NSTabViewItem alloc] initWithIdentifier:entry[0]];tab.label=entry[0];tab.view=entry[1];[tabs addTabViewItem:tab];
     }
     [tabs.widthAnchor constraintEqualToConstant:606].active=YES;[tabs.heightAnchor constraintEqualToConstant:360].active=YES;
     NSMutableArray *selectors=[NSMutableArray array];
-    for(NSString *title in @[@"设备",@"操作与按键",@"关于"]) {
+    for(NSString *title in @[@"设备",@"操作与按键",@"权限设置",@"关于"]) {
         NSButton *button=[NSButton buttonWithTitle:title target:self action:@selector(selectPanelTab:)];
         button.bordered=NO;button.font=[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
         button.tag=selectors.count;[selectors addObject:button];
     }
     tabButtons=selectors;
     NSStackView *tabRow=[NSStackView stackViewWithViews:tabButtons];tabRow.spacing=24;
-    [self selectPanelTab:missingPenAccess() ? tabButtons[1] : tabButtons.firstObject];
+    [tabRow insertArrangedSubview:[NSView new] atIndex:0];
+    [tabRow addArrangedSubview:[NSView new]];
+    [tabRow.widthAnchor constraintEqualToConstant:606].active=YES;
+    [tabRow.arrangedSubviews.firstObject.widthAnchor constraintEqualToAnchor:tabRow.arrangedSubviews.lastObject.widthAnchor].active=YES;
+
     NSStackView *actions=[NSStackView stackViewWithViews:@[
         [NSButton buttonWithTitle:@"重新连接" target:self action:@selector(retry:)],
         [NSButton buttonWithTitle:@"蓝牙设置" target:self action:@selector(settings:)],
         [NSButton buttonWithTitle:@"复制诊断" target:self action:@selector(copyDiagnostics:)]]];actions.spacing=12;
+    bottomActions=actions;
+    [self selectPanelTab:(automatic && missingPenAccess()) ? tabButtons[2] : tabButtons.firstObject];
     NSStackView *root=panelStack(@[heading,tabRow,tabs,actions]);root.spacing=8;
     NSView *content=[[NSView alloc] initWithFrame:NSMakeRect(0,0,650,590)];
     content.wantsLayer=YES;content.layer.backgroundColor=NSColor.windowBackgroundColor.CGColor;
@@ -553,6 +567,8 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
 }
 - (void)selectPanelTab:(NSButton *)sender {
     [controlTabs selectTabViewItemAtIndex:sender.tag];
+    bottomActions.hidden=sender.tag==2;
+    if(sender.tag==2) [self updateAccessButton];
     for(NSButton *button in tabButtons)button.attributedTitle=[[NSAttributedString alloc] initWithString:button.title
         attributes:@{NSForegroundColorAttributeName:button==sender?NSColor.controlAccentColor:NSColor.secondaryLabelColor,
             NSFontAttributeName:[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold]}];
@@ -562,51 +578,68 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     [controlWindow makeKeyAndOrderFront:nil];nextPollMs=0;[self tick];[NSApp activateIgnoringOtherApps:YES];
 }
 - (void)showAccessPane {
-    [self selectPanelTab:tabButtons[1]];
-    [self updateAccessButton];
+    [self selectPanelTab:tabButtons[2]];
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)application hasVisibleWindows:(BOOL)visible {
     (void)application;(void)visible;[self showSettings:nil];return YES;
 }
 - (void)updateAccessButton {
-    if (!accessButton) return;
+    if (!accessPane) return;
+    if (!automatic) {
+        [accessPane renderRequired:penRequired(1,1) missing:PenPost restricted:NO];
+        [accessPane renderConnection:YES];
+        panelText(accessPane.hint,@"预览示例 · 权限状态以设备实测为准");
+        return;
+    }
     unsigned missing=missingPenAccess();
-    accessButton.enabled=missing!=0;
-    accessButton.title=(missing & PenListen) ? @"开启输入监控…" :
-        (missing & PenPost) ? @"开启设备控制和数据访问…" : @"权限已就绪";
+    [accessPane renderConnection:penConnected || penInput.source!=NULL];
+    [accessPane renderRequired:penRequired(penInput.localPressure,penInput.localKeys)
+                      missing:missing restricted:CBManager.authorization==CBManagerAuthorizationRestricted];
     if (!(missing & PenPost)) penInput.denied=NO;
+    panelText(accessPane.hint,missing ? @"授权后返回此页重新检查。也可先使用已授权的功能。" :
+        @"所需权限已就绪。保持菜单栏应用运行即可使用。");
 }
-- (void)requestPenAccess:(id)sender {
+- (void)startUsingPen:(id)sender {
     (void)sender;
-    unsigned missing=missingPenAccess();
-    if (!missing) { [self updateAccessButton]; return; }
-    BOOL listen=(missing & PenListen)!=0;
-    NSString *anchor=listen ? @"Privacy_ListenEvent" : @"Privacy_Accessibility";
-    if (listen) CGRequestListenEventAccess();
-    else CGRequestPostEventAccess();
+    [self selectPanelTab:tabButtons.firstObject];
+    nextPollMs=0;[self tick];
+}
+- (void)recheckAccess:(id)sender {
+    [self updateAccessButton];
+    nextPollMs=0;[self tick];
+    if ((missingPenAccess() & (PenListen | PenPost)) || (penInput.manager && !penInput.opened))
+        [self reopenForAccess:sender];
+}
+- (void)requestPenAccess:(NSButton *)sender {
+    unsigned flag=(unsigned)sender.tag;
+    if (!(missingPenAccess() & flag)) { [self updateAccessButton];return; }
+    NSString *anchor=@"Privacy_Bluetooth";
+    if (flag==PenListen) { CGRequestListenEventAccess();anchor=@"Privacy_ListenEvent"; }
+    if (flag==PenPost) { CGRequestPostEventAccess();anchor=@"Privacy_Accessibility"; }
+    if (!(missingPenAccess() & flag)) { [self updateAccessButton];return; }
     NSURL *url=[NSURL URLWithString:[@"x-apple.systempreferences:com.apple.preference.security?" stringByAppendingString:anchor]];
-    pendingAccess=listen ? PenListen : PenPost;
+    pendingAccess=flag==PenBluetooth ? 0 : flag;
     if (![[NSWorkspace sharedWorkspace] openURL:url]) {
         pendingAccess=0;
-        motionDetail.stringValue=@"请在系统设置的隐私与安全中允许 Xiaomi Pen，然后点重新载入权限。";
+        panelText(accessPane.hint,@"请打开系统设置中的隐私与安全，允许 Xiaomi Pen。");
     }
 }
 - (void)applicationDidBecomeActive:(NSNotification *)note {
     (void)note;
-    if (!pendingAccess) return;
+    if (!pendingAccess) { if (accessPane) [self updateAccessButton]; return; }
     if (penNeedsRefresh(&pendingAccess,missingPenAccess())) [self reopenForAccess:nil];
     else [self updateAccessButton];
 }
 - (void)reopenForAccess:(id)sender {
     (void)sender;
     if (reopening) return;
-    if (penInput.buttons) {motionDetail.stringValue=@"请松开笔键后再重新载入权限。";return;}
+    if (penInput.buttons) {panelText(accessPane.hint,@"请松开笔键后再重新检查。");return;}
     reopening=YES;
     NSTask *task=[NSTask new];
     task.executableURL=[NSURL fileURLWithPath:@"/usr/bin/open"];
     task.arguments=@[@"-n",NSBundle.mainBundle.bundlePath,@"--args",@"--permission-reopen"];
     if ([task launchAndReturnError:NULL]) [NSApp terminate:nil];
-    else {reopening=NO;motionDetail.stringValue=@"重新打开失败，请从菜单栏退出再打开 Xiaomi Pen。";}
+    else {reopening=NO;panelText(accessPane.hint,@"重新打开失败，请从菜单栏退出再打开 Xiaomi Pen。");}
 }
 - (void)changeMotion:(id)sender {
     unsigned units=sender==scrollSpeed?pen_motion_slider_units(scrollSpeed.doubleValue):
@@ -679,7 +712,7 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
 }
 - (void)copyDiagnostics:(id)sender {
     (void)sender;NSDictionary *power=[self currentPowerSnapshot],*pressure=pressureSnapshot();
-    NSDictionary *safe=@{@"appVersion":@"0.7",@"connection":penHidAttached(targetAddress)?@"hid_connected":identityPaired?@"paired":@"waiting",
+    NSDictionary *safe=@{@"appVersion":@"0.8",@"connection":penHidAttached(targetAddress)?@"hid_connected":identityPaired?@"paired":@"waiting",
         @"pairedIdentityKnown":@(identityPaired),@"hidAttached":@(penHidAttached(targetAddress)),
         @"powerStateAvailable":@(power.count>0),@"powerErrors":@(number(power,@"Errors")),
         @"pressureServiceFresh":@(number(pressure,@"last_report_ms") && nowMs()-number(pressure,@"last_report_ms")<=500),
@@ -999,8 +1032,9 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     NSString *menuTitle=socKnown && [[NSUserDefaults standardUserDefaults] boolForKey:@"ShowBattery"]?
         [NSString stringWithFormat:@" %llu%%",(unsigned long long)number(snapshot,@"Soc")]:@"";
     if(![item.button.title isEqual:menuTitle])item.button.title=menuTitle;
+    penConnected=in.connected || attached;
     if(!panelVisible)return; // No offscreen labels, progress or layout work.
-    [self updateAccessButton];
+    if(controlTabs.selectedTabViewItem.view==accessPane) [self updateAccessButton];
     if(![connectionDetail.stringValue isEqual:state])connectionDetail.stringValue=state;
     NSString *service=@"内核触控笔驱动未启用（需启动参数 touch-pen=1）。";
     if(health.count) {
@@ -1087,7 +1121,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     if (once || probe) {
         NSDictionary *result = probe ? @{@"apiCompatible": @(nativeBluetoothClass() != Nil), @"bluetoothClientStarted": @NO} :
             @{@"backend": @"IOKit/ShengPenState", @"snapshot": powerSnapshot(),
-              @"app_version":@"0.7",@"pressure_service":pressureSnapshot()};
+              @"app_version":@"0.8",@"pressure_service":pressureSnapshot()};
         NSData *data = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
         puts([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding].UTF8String);
         return probe ? ([result[@"apiCompatible"] boolValue] ? 0 : 2) : ([result[@"snapshot"] count] ? 0 : 2);
@@ -1108,6 +1142,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     [status tick];
     if(openWindow)[status showSettings:nil];
     if(permissionReopen) [status showAccessPane];
+    if (penTest.until) fprintf(stderr,"pen-access missing=%u\n",missingPenAccess());
     NSTimer *timer = [NSTimer timerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) {
         (void)t; [status tick]; penSyncMap();
         if (penTest.until) {

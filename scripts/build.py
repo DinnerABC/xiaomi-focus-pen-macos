@@ -175,8 +175,8 @@ def build_app(out: Path, target: str, live_activity_mode: str, sdk_developer_dir
             CFBundleInfoDictionaryVersion='6.0',
             CFBundlePackageType='XPC!',
             CFBundleSupportedPlatforms=['MacOSX'],
-            CFBundleVersion='7',
-            CFBundleShortVersionString='0.7',
+            CFBundleVersion='8',
+            CFBundleShortVersionString='0.8',
             LSMinimumSystemVersion='27.3',
             NSExtension=dict(NSExtensionPointIdentifier='com.apple.widgetkit-extension'),
         )
@@ -192,8 +192,8 @@ def build_app(out: Path, target: str, live_activity_mode: str, sdk_developer_dir
         CFBundleDisplayName='Xiaomi Pen',
         CFBundleExecutable='xiaomi-pen-status',
         CFBundlePackageType='APPL',
-        CFBundleVersion='7',
-        CFBundleShortVersionString='0.7',
+        CFBundleVersion='8',
+        CFBundleShortVersionString='0.8',
         CFBundleIconFile='AppIcon',
         NSHighResolutionCapable=True,
         LSMinimumSystemVersion='27.0',
@@ -207,6 +207,7 @@ def build_app(out: Path, target: str, live_activity_mode: str, sdk_developer_dir
     shutil.copy2(ROOT / 'README.md', resources / 'README.md')
     shutil.copy2(ROOT / 'UPSTREAM.json', resources / 'UPSTREAM.json')
     shutil.copytree(ROOT / 'licenses', resources / 'licenses')
+    shutil.copytree(ROOT / 'docs', resources / 'docs', ignore=shutil.ignore_patterns('.*'))
 
     if appex is not None:
         run('codesign', '--force', '--sign', sign_identity, '--pagesize', '4096',
@@ -223,7 +224,7 @@ def build_app(out: Path, target: str, live_activity_mode: str, sdk_developer_dir
     manifest = dict(
         designated_requirement=dr,
         version=3,
-        app_version='0.7',
+        app_version='0.8',
         target=target,
         daemon_required=False,
         live_activity_enabled=live_activity_enabled,
