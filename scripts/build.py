@@ -84,9 +84,45 @@ def detect_live_activity_sdk(explicit_dir=None, mode='auto'):
     return None
 
 
+SIGNING_PIN = Path.home() / 'Library/Application Support/Xiaomi Pen/signing.sha1'
+
+
+def resolve_signer(value):
+    if value is not None:
+        return value
+    if not SIGNING_PIN.is_file():
+        raise SystemExit('Run scripts/setup-signing.py once or use --sign - for a disposable test.')
+    fingerprint = SIGNING_PIN.read_text().strip()
+    if not re.fullmatch(r'[0-9A-F]{40}', fingerprint):
+        raise SystemExit('Invalid Xiaomi Pen signing pin. Refusing ad-hoc fallback.')
+    return fingerprint
+
+
+def requirement(app):
+    output = subprocess.check_output(['codesign','-d','-r-',str(app)],
+                                     stderr=subprocess.STDOUT, text=True)
+    return next(line.split('=>',1)[1].strip() for line in output.splitlines() if 'designated =>' in line)
+
+
+def check_update(old, new):
+    for app in (old, new):
+        run('codesign','--verify','--strict','--deep',app)
+    for source, target in ((old,new),(new,old)):
+        run('codesign','--verify','--strict','-R=' + requirement(source),target)
+
+
 def build_app(out: Path, target: str, live_activity_mode: str, sdk_developer_dir: str | None, sign_identity: str):
-    if out.exists() and any(out.iterdir()):
-        shutil.rmtree(out)
+    if (out / 'manifest.json').is_symlink() or (out / APP_NAME).is_symlink():
+        raise SystemExit('Refusing symlinked output files.')
+    if (out / APP_NAME).exists() or (out / 'manifest.json').exists():
+        try:
+            previous = json.loads((out / 'manifest.json').read_text())
+            executable = out / APP_NAME / 'Contents/MacOS/xiaomi-pen-status'
+            if previous.get('app_executable_sha256') != sha(executable):
+                raise ValueError('previous executable changed')
+        except (OSError, ValueError, AttributeError) as error:
+            raise SystemExit(f'Use a separate --out directory. Unrecognized output: {error}')
+        shutil.rmtree(out / APP_NAME)
     out.mkdir(parents=True, exist_ok=True)
 
     app = out / APP_NAME
@@ -117,7 +153,7 @@ def build_app(out: Path, target: str, live_activity_mode: str, sdk_developer_dir
                 '-o', bridge_obj, env=la_env)
             run('xcrun', '--sdk', 'macosx', 'swiftc', '-target', target, '-O',
                 app_obj, bridge_obj,
-                '-framework', 'AppKit', '-framework', 'QuartzCore', '-framework', 'CoreBluetooth', '-framework', 'IOKit',
+                '-framework', 'AppKit', '-framework', 'QuartzCore', '-framework', 'CoreBluetooth', '-framework', 'IOKit', '-framework', 'CoreGraphics',
                 '-Xlinker', '-weak_framework', '-Xlinker', 'ActivityKit',
                 '-Xlinker', '-weak_framework', '-Xlinker', 'SwiftUI',
                 '-Xlinker', '-rpath', '-Xlinker', '/usr/lib/swift',
@@ -147,7 +183,7 @@ def build_app(out: Path, target: str, live_activity_mode: str, sdk_developer_dir
         (appex / 'Contents/Info.plist').write_bytes(plistlib.dumps(appex_info))
     else:
         run(*common, '-fobjc-arc', '-framework', 'AppKit', '-framework', 'QuartzCore',
-            '-framework', 'CoreBluetooth', '-framework', 'IOKit',
+            '-framework', 'CoreBluetooth', '-framework', 'IOKit', '-framework', 'CoreGraphics',
             ROOT / 'src/xiaomi-pen-status.m', '-o', executable)
 
     info = dict(
@@ -175,12 +211,17 @@ def build_app(out: Path, target: str, live_activity_mode: str, sdk_developer_dir
     if appex is not None:
         run('codesign', '--force', '--sign', sign_identity, '--pagesize', '4096',
             '--identifier', APPEX_BUNDLE_ID, appex)
+    # Neither a local certificate nor an ad-hoc signature grants private Bluetooth access.
     run('codesign', '--force', '--sign', sign_identity, '--pagesize', '4096',
         '--entitlements', ROOT / 'src/status.entitlements', app)
     for verify_target in ([app, appex] if appex is not None else [app]):
         run('codesign', '--verify', '--strict', verify_target)
 
+    dr = requirement(app)
+    if sign_identity != '-' and ('cdhash ' in dr or BUNDLE_ID not in dr):
+        raise SystemExit('Unstable designated requirement: ' + dr)
     manifest = dict(
+        designated_requirement=dr,
         version=3,
         app_version='0.7',
         target=target,
@@ -194,10 +235,16 @@ def build_app(out: Path, target: str, live_activity_mode: str, sdk_developer_dir
     return app
 
 
-def install_user(app_src: Path, install_dir: Path, enable_agent: bool):
+def install_user(app_src: Path, install_dir: Path, enable_agent: bool, migrate=False):
     install_dir.mkdir(parents=True, exist_ok=True)
     dest = install_dir / APP_NAME
     if dest.exists():
+        if not migrate:
+            check_update(dest,app_src)
+        if sha(dest/'Contents/MacOS/xiaomi-pen-status') == sha(app_src/'Contents/MacOS/xiaomi-pen-status'):
+            run('codesign','--verify','--strict','--deep',dest)
+            print('Already installed. Keeping the running instance.')
+            return
         shutil.rmtree(dest)
     shutil.copytree(app_src, dest, symlinks=True)
     if enable_agent:
@@ -234,7 +281,9 @@ def main():
                         default='arm64-apple-macos27.0', help='Mach-O target triple (use arm64 on standard macOS)')
     parser.add_argument('--live-activity', choices=('auto', 'on', 'off'), default='auto')
     parser.add_argument('--sdk-developer-dir', default=None)
-    parser.add_argument('--sign', default='-', help='codesign identity (default ad-hoc "-")')
+    parser.add_argument('--sign', help='Default: pinned local certificate. Use - for disposable tests.')
+    parser.add_argument('--check-against', type=Path, help='Check both build identities before deployment')
+    parser.add_argument('--migrate-identity', action='store_true', help='Allow an explicit one-time signing change')
     parser.add_argument('--install', action='store_true', help='Install into --install-dir and user LaunchAgent')
     parser.add_argument('--install-dir', type=Path, default=Path('/Applications'))
     parser.add_argument('--no-agent', action='store_true', help='Skip ~/Library/LaunchAgents registration on --install')
@@ -244,9 +293,11 @@ def main():
     if args.uninstall:
         uninstall_user(args.install_dir)
         return
-    app = build_app(args.out.resolve(), args.target, args.live_activity, args.sdk_developer_dir, args.sign)
+    app = build_app(args.out.resolve(), args.target, args.live_activity, args.sdk_developer_dir, resolve_signer(args.sign))
+    if args.check_against:
+        check_update(args.check_against, app)
     if args.install:
-        install_user(app, args.install_dir.expanduser().resolve(), enable_agent=not args.no_agent)
+        install_user(app, args.install_dir.expanduser().resolve(), enable_agent=not args.no_agent, migrate=args.migrate_identity)
 
 
 if __name__ == '__main__':

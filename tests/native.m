@@ -1,4 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#import <CoreGraphics/CoreGraphics.h>
+#include <assert.h>
+static unsigned sent;
+static CGEventType lastType;
+static int64_t lastCode;
+static CGEventFlags lastFlags;
+static bool allowPost;
+static void recordEvent(CGEventTapLocation tap, CGEventRef event) {
+    assert(tap == kCGHIDEventTap);
+    ++sent;
+    lastType = CGEventGetType(event);
+    lastCode = CGEventGetIntegerValueField(event,kCGKeyboardEventKeycode);
+    lastFlags = CGEventGetFlags(event);
+}
+#define CGEventPost recordEvent
+#define CGPreflightPostEventAccess() allowPost
 #define main pen_program_main
 #include "../src/xiaomi-pen-status.m"
 #undef main
@@ -185,7 +201,70 @@ static void testDockNoticeParsing(void) {
     m[@"Hall3"]=@"0";assert(!dockNoticeInput(m,1000).valid);
     puts("PASS dock snapshot: physical Hall fields independent of BLE identity, battery zero/unknown/stale/type bounds");
 }
+static void testButtonActions(void) {
+    penInput.localKeys = YES;
+    penInput.options = pen_motion_pack_v3(1000,2,0,PEN_KEY_RIGHT_CLICK,PEN_KEY_RIGHT_CLICK,PEN_KEY_REDO);
+    penButtons(4);
+    assert(!sent && penInput.denied);
+    penButtons(0);
+    allowPost = true;
+    penButtons(4);
+    penButtons(4);
+    assert(sent == 2 && lastType == kCGEventKeyUp && lastCode == 6);
+    assert((lastFlags & kCGEventFlagMaskCommand) && (lastFlags & kCGEventFlagMaskShift));
+    penButtons(0);
+    penButtons(1);
+    penButtons(3);
+    assert(sent == 3 && lastType == kCGEventRightMouseDown);
+    penInput.options = pen_motion_pack_v3(1000,2,0,PEN_KEY_DISABLED,PEN_KEY_BRUSH,PEN_KEY_NATIVE);
+    penButtons(2);
+    assert(sent == 3);
+    penRemoved(NULL,0,NULL,NULL);
+    assert(sent == 4 && lastType == kCGEventRightMouseUp && !penInput.buttons);
+    penButtons(1);
+    assert(sent == 4);
+    penButtons(2);
+    assert(sent == 6 && lastCode == 11);
+    penButtons(0);
+    penInput.localKeys = NO;
+    penButtons(1);
+    penButtons(0);
+    assert(sent == 6);
+    penInput.localKeys = YES;
+    penInput.options = 874726376;
+    penButtons(3);
+    penButtons(0);
+    assert(sent == 6);
+    NSArray *original = @[@{@"HIDKeyboardModifierMappingSrc":@123}];
+    NSArray *map = penDesiredMap(original,874726376,YES);
+    assert(map.count == 2 && [map[0] isEqual:original[0]]);
+    assert([map[1][@"HIDKeyboardModifierMappingSrc"] isEqual:@0x70000006eULL]);
+    penInput.localKeys = penInput.dualFocus = YES;
+    penButtons(4);
+    penButtons(4);
+    assert(sent == 6 && penInput.focusPending);
+    penButtons(0);
+    assert(sent == 8 && lastType == kCGEventLeftMouseUp);
+    penButtons(4);
+    penFocusTick(penInput.focusStart + 319);
+    assert(!penInput.airActive);
+    penFocusTick(penInput.focusStart + 320);
+    assert(penInput.airActive);
+    penInput.firstDelta = penInput.focusStart + 321;
+    penInput.dx = 8;
+    penFocusTick(penInput.focusStart + 360);
+    assert(sent == 9 && lastType == kCGEventMouseMoved);
+    penButtons(0);
+    assert(sent == 9 && !penInput.airActive);
+    penButtons(4);
+    penRemoved(NULL,0,NULL,NULL);
+    assert(sent == 9 && !penInput.focusPending);
+    penInput.localKeys = penInput.dualFocus = NO;
+    puts("PASS focus tap, hold threshold, motion, release and disconnect");
+    puts("PASS simulated key dispatch, denied access, repeats, remap, shared hold, removal and kernel ownership");
+}
 int main(void) {
+    @autoreleasepool {testButtonActions();}
     @autoreleasepool {testDockNoticeParsing();}
     @autoreleasepool {
         ConsentStatusFixture *idle=[ConsentStatusFixture new];

@@ -18,17 +18,17 @@ def main():
         out = Path(tmp)
         common = ('xcrun', '--sdk', 'macosx', 'clang', '-Wall', '-Wextra', '-Werror',
                   '-fsanitize=address,undefined', '-fno-omit-frame-pointer')
-        for name, src in (('policy', 'tests/policy.c'), ('dock', 'tests/dock.c')):
+        for name, src in (('policy', 'tests/policy.c'), ('dock', 'tests/dock.c'), ('reports', 'tests/reports.c')):
             binary = out / name
             run(*common, '-std=c11', ROOT / src, '-o', binary)
             run(binary)
         native = out / 'native'
         run(*common, '-fobjc-arc', '-framework', 'AppKit', '-framework', 'QuartzCore',
-            '-framework', 'CoreBluetooth', '-framework', 'IOKit',
+            '-framework', 'CoreBluetooth', '-framework', 'IOKit', '-framework', 'CoreGraphics',
             ROOT / 'tests/native.m', '-o', native)
         run(native)
         dist = out / 'dist'
-        run(sys.executable, ROOT / 'scripts/build.py', '--out', dist, '--target', 'arm64-apple-macos27.0')
+        run(sys.executable, ROOT / 'scripts/build.py', '--out', dist, '--sign', '-', '--target', 'arm64-apple-macos27.0')
     print('PASS xiaomi-focus-pen-macos host checks')
 
 

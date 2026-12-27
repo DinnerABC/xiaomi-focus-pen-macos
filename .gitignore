@@ -3,3 +3,18 @@ dist/
 .DS_Store
 __pycache__/
 *.pyc
+
+# Local signing material, diagnostics and packaged apps
+*.key
+*.p12
+*.pfx
+*.pem
+*.cer
+*.mobileprovision
+*.keychain*
+signing.sha1
+*.app/
+*.dmg
+*.zip
+*.tar
+*.log

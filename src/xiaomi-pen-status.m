@@ -88,14 +88,29 @@ static NSDictionary *validatedPressureSnapshot(id raw,uint64_t now) {
     if(d[@"keymap_error"] && (![d[@"keymap_error"] isKindOfClass:[NSNumber class]] || number(d,@"keymap_error")>4096))return @{};
     return d;
 }
+#include "PenInput.h"
+#include "../include/PenAccess.h"
+
+static unsigned missingPenAccess(void) {
+    return penAccessMissing(penInput.localPressure,penInput.localKeys,
+        !(penInput.localPressure || penInput.localKeys) || CGPreflightListenEventAccess(),
+        !penInput.localKeys || CGPreflightPostEventAccess());
+}
+
 static NSDictionary *pressureSnapshot(void) {
+    if (penInput.localPressure) {
+        return @{@"running":@(penInput.opened), @"reports":@(penInput.reports),
+                 @"pressure":@(penInput.pressure), @"buttons":@(penInput.buttons),
+                 @"maximum":@(penInput.maximum ?: 4095), @"last_report_ms":@(penInput.sampled),
+                 @"input_access":@(!penInput.opened), @"bridge_error":@(!penInput.opened)};
+    }
     uint64_t state[6] = {0};
     size_t size = sizeof state;
     if (sysctlbyname("kern.unixnu_pen_ble_state", state, &size, NULL, 0) != 0 ||
         size != sizeof state || state[0] != 1)
         return @{};
     const uint64_t now = nowMs();
-    const uint64_t lastReportMs = state[5] <= now ? state[5] : now;
+    const uint64_t lastReportMs = state[5] <= now && state[1] ? state[5] : 0;
     const uint32_t pressure = state[2] <= 8191u ? (uint32_t)state[2] : 8191u;
     const uint32_t buttons = state[3] <= 7u ? (uint32_t)state[3] : 0u;
     NSDictionary *raw = @{
@@ -198,14 +213,15 @@ static BOOL penHidAttached(uint64_t address) {
     if (!address) return NO;
     io_iterator_t iterator = IO_OBJECT_NULL;
     NSMutableDictionary *matching=CFBridgingRelease(IOServiceMatching("IOHIDUserDevice"));
-    matching[@"IOPropertyMatch"]=@{@"VendorID":@0x22,@"ProductID":@0x4d80};
+    matching[@"IOPropertyMatch"]=@{@"VendorID":@0x22};
     if (IOServiceGetMatchingServices(kIOMainPortDefault, (__bridge_retained CFDictionaryRef)matching, &iterator)) return NO;
     BOOL found = NO;
     io_service_t service;
     while ((service = IOIteratorNext(iterator))) {
         NSString *transport=CFBridgingRelease(IORegistryEntryCreateCFProperty(service,CFSTR("Transport"),NULL,0));
+        NSNumber *pid=CFBridgingRelease(IORegistryEntryCreateCFProperty(service,CFSTR("ProductID"),NULL,0));
         id identity=CFBridgingRelease(IORegistryEntryCreateCFProperty(service,CFSTR("DeviceAddress"),NULL,0));
-        if(([transport isEqual:@"Bluetooth"] || [transport isEqual:@"Bluetooth Low Energy"]) &&
+        if(pen_full_scale(pid.unsignedIntValue) && ([transport isEqual:@"Bluetooth"] || [transport isEqual:@"Bluetooth Low Energy"]) &&
             [normalizedAddress(identity) isEqual:addressText(address)])found=YES;
         IOObjectRelease(service);
     }
@@ -223,7 +239,7 @@ static NSString *uniquePairedPenHid(id<NativePenBluetooth> bluetooth) {
             NSDictionary *d = CFBridgingRelease(raw);
             NSString *address = normalizedAddress(d[@"DeviceAddress"]);
             NSString *transport = d[@"Transport"];
-            if (address && number(d, @"VendorID") == 0x22 && number(d, @"ProductID") == 0x4d80 &&
+            if (address && number(d, @"VendorID") == 0x22 && pen_full_scale((unsigned)number(d, @"ProductID")) &&
                 ([transport isEqual:@"Bluetooth"] || [transport isEqual:@"Bluetooth Low Energy"])) {
                 id<NativePenBluetooth> device = [bluetooth deviceFromAddressString:address];
                 if (device && [device paired]) [addresses addObject:address];
@@ -308,6 +324,9 @@ static int instanceLock(void) {
     NSStatusItem *item;
     NSMenuItem *stateRow, *batteryRow, *placementRow;
     NSWindow *controlWindow;
+    NSButton *accessButton;
+    unsigned pendingAccess;
+    BOOL reopening;
     NSTextField *connectionDetail,*serviceDetail,*batteryDetail,*placementDetail,*pressureValue,*buttonDetail;
     NSProgressIndicator *pressureBar;
     NSSlider *scrollSpeed;
@@ -373,7 +392,16 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
             NSNumber *savedV3=[defaults objectForKey:@"PenMotionOptionsV3"];
             NSNumber *savedV2=[defaults objectForKey:@"PenMotionOptionsV2"];
             unsigned options=savedV3?savedV3.unsignedIntValue:(savedV2?savedV2.unsignedIntValue:PEN_MOTION_DEFAULT_V3);
-            if(pen_motion_valid(options))sysctlbyname("kern.unixnu_pen_motion",NULL,NULL,&options,sizeof options);
+            penInput.options = pen_motion_valid(options) ? options : PEN_MOTION_DEFAULT_V3;
+            unsigned current = 0;
+            size_t length = sizeof current;
+            penInput.localKeys = sysctlbyname("kern.unixnu_pen_motion",&current,&length,NULL,0) != 0 && errno == ENOENT;
+            penInput.localPressure = !pressureSnapshot().count;
+            penInput.dualFocus = penInput.localKeys && (![defaults objectForKey:@"PenDualFocus"] ||
+                [defaults boolForKey:@"PenDualFocus"]);
+            if (penInput.localKeys || penInput.localPressure) penStart();
+            if (!penInput.localKeys && length == sizeof current && pen_motion_valid(current))
+                sysctlbyname("kern.unixnu_pen_motion",NULL,NULL,&penInput.options,sizeof penInput.options);
         }
         if (menu) {
             item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
@@ -429,6 +457,7 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     unsigned motion=PEN_MOTION_DEFAULT_V3;size_t motionSize=sizeof motion;
     BOOL motionAvailable=sysctlbyname("kern.unixnu_pen_motion",&motion,&motionSize,NULL,0)==0 && motionSize==sizeof motion && pen_motion_valid(motion);
     if(!motionAvailable)motion=PEN_MOTION_DEFAULT_V3;
+    if (penInput.localKeys) { motion = penInput.options; motionAvailable = YES; }
     scrollSpeed=[NSSlider sliderWithValue:pen_motion_slider_position(motion&8191) minValue:0 maxValue:1000 target:self action:@selector(changeMotion:)];
     scrollSpeed.continuous=NO;scrollSpeed.enabled=motionAvailable;
     [scrollSpeed.widthAnchor constraintEqualToConstant:380].active=YES;
@@ -456,7 +485,8 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     [keyActionFocus addItemsWithTitles:keyTitles(@"原生 F19")];
     [keyActionA selectItemAtIndex:pen_motion_key_mode(motion,0)];
     [keyActionB selectItemAtIndex:pen_motion_key_mode(motion,1)];
-    [keyActionFocus selectItemAtIndex:pen_motion_key_mode(motion,2)];
+    if (penInput.localKeys) [keyActionFocus addItemWithTitle:@"短按左键 · 长按隔空移动"];
+    [keyActionFocus selectItemAtIndex:penInput.dualFocus ? PEN_KEY_MODE_COUNT : pen_motion_key_mode(motion,2)];
     for(NSPopUpButton *control in @[scrollDirection,stabilization,keyActionA,keyActionB,keyActionFocus]) {
         control.target=self;control.action=@selector(changeMotion:);control.enabled=motionAvailable;
     }
@@ -466,21 +496,29 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
         NSStackView *row=[NSStackView stackViewWithViews:@[lbl,popup]];row.spacing=10;return row;
     };
     NSStackView *speedRow=[NSStackView stackViewWithViews:@[speedInput,scrollDirection,stabilization]];speedRow.spacing=12;
+    if (penInput.localKeys) {
+        stabilization.enabled = NO;
+        [stabilization removeAllItems];
+        [stabilization addItemWithTitle:@"防抖由内核管理"];
+    }
     NSStackView *keyList=[NSStackView stackViewWithViews:@[
         keyLine(@"侧键 A（靠近笔尖）",keyActionA),
         keyLine(@"侧键 B（靠近笔尾）",keyActionB),
         keyLine(@"焦点键（顶部圆点）",keyActionFocus)]];
     keyList.orientation=NSUserInterfaceLayoutOrientationVertical;keyList.alignment=NSLayoutAttributeLeading;keyList.spacing=8;
-    motionDetail=panelLabel(motionAvailable?@"已保存的配置；松开按键后生效，无需辅助功能权限。":@"当前内核不支持，请安装配套版本。",12,NO);
+    motionDetail=panelLabel(penInput.localKeys?@"应用运行时生效。授权后返回这里，应用会重新检查。":motionAvailable?@"已保存的配置；松开按键后生效，无需辅助功能权限。":@"当前内核不支持，请安装配套版本。",12,NO);
+    accessButton=[NSButton buttonWithTitle:@"检查权限" target:self action:@selector(requestPenAccess:)];
+    NSStackView *permissions=[NSStackView stackViewWithViews:@[accessButton,
+        [NSButton buttonWithTitle:@"重新载入权限" target:self action:@selector(reopenForAccess:)]]];
     NSView *controls=panelStack(@[speedDetail,scrollSpeed,
         panelLabel(@"左半段 0～1 精调；右半段 1～50；0 关闭滚动，最小步进 0.01。",12,NO),
         speedRow,panelLabel(@"按键功能（三键均支持独立自选）",14,YES),keyList,motionDetail,
-        panelLabel(@"快捷按键由内核原生 HID 发出，离屏空中按压也可直接触发截屏、撤销、搜索等操作。",12,NO)]);
+        (penInput.localKeys || penInput.localPressure) ? permissions : panelLabel(@"快捷按键由内核原生 HID 发出，离屏空中按压也可直接触发截屏、撤销、搜索等操作。",12,NO)]);
     NSView *about=panelStack(@[
-        panelLabel(@"Xiaomi Pen 0.6",18,YES),
+        panelLabel(@"Xiaomi Pen 0.7",18,YES),
         panelLabel(@"@UniXnu · @DinnerABC",14,YES),
         panelLabel(@"适用于 Xiaomi Pad 6S Pro 的 macOS 焦点触控笔工具。",14,NO),
-        panelLabel(@"连接与磁吸信息来自系统设备状态；笔压与三颗物理按键（A / B / 焦点键）均由内核直接接收，开箱即用，无需输入监控或辅助功能权限。",13,NO),
+        panelLabel(@"连接与磁吸信息来自系统设备状态。应用可通过 HID 读取笔压和三键，按键映射需要系统授权。",13,NO),
         panelLabel(@"顶部磁吸提示采用类灵动岛弹性胶囊，不抢占前台焦点，兼容 macOS 27.2 与 27.3。",13,NO),
         panelLabel(@"逐应用按键映射与自定义压力曲线尚未接入。诊断摘要不包含笔地址、设备标识或密钥。",13,NO),
         [NSButton buttonWithTitle:@"查看来源与许可证" target:self action:@selector(about:)]]);
@@ -498,7 +536,7 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     }
     tabButtons=selectors;
     NSStackView *tabRow=[NSStackView stackViewWithViews:tabButtons];tabRow.spacing=24;
-    [self selectPanelTab:tabButtons.firstObject];
+    [self selectPanelTab:missingPenAccess() ? tabButtons[1] : tabButtons.firstObject];
     NSStackView *actions=[NSStackView stackViewWithViews:@[
         [NSButton buttonWithTitle:@"重新连接" target:self action:@selector(retry:)],
         [NSButton buttonWithTitle:@"蓝牙设置" target:self action:@selector(settings:)],
@@ -523,21 +561,73 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     (void)sender;[self makeSettingsWindow];
     [controlWindow makeKeyAndOrderFront:nil];nextPollMs=0;[self tick];[NSApp activateIgnoringOtherApps:YES];
 }
+- (void)showAccessPane {
+    [self selectPanelTab:tabButtons[1]];
+    [self updateAccessButton];
+}
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)application hasVisibleWindows:(BOOL)visible {
     (void)application;(void)visible;[self showSettings:nil];return YES;
+}
+- (void)updateAccessButton {
+    if (!accessButton) return;
+    unsigned missing=missingPenAccess();
+    accessButton.enabled=missing!=0;
+    accessButton.title=(missing & PenListen) ? @"开启输入监控…" :
+        (missing & PenPost) ? @"开启设备控制和数据访问…" : @"权限已就绪";
+    if (!(missing & PenPost)) penInput.denied=NO;
+}
+- (void)requestPenAccess:(id)sender {
+    (void)sender;
+    unsigned missing=missingPenAccess();
+    if (!missing) { [self updateAccessButton]; return; }
+    BOOL listen=(missing & PenListen)!=0;
+    NSString *anchor=listen ? @"Privacy_ListenEvent" : @"Privacy_Accessibility";
+    if (listen) CGRequestListenEventAccess();
+    else CGRequestPostEventAccess();
+    NSURL *url=[NSURL URLWithString:[@"x-apple.systempreferences:com.apple.preference.security?" stringByAppendingString:anchor]];
+    pendingAccess=listen ? PenListen : PenPost;
+    if (![[NSWorkspace sharedWorkspace] openURL:url]) {
+        pendingAccess=0;
+        motionDetail.stringValue=@"请在系统设置的隐私与安全中允许 Xiaomi Pen，然后点重新载入权限。";
+    }
+}
+- (void)applicationDidBecomeActive:(NSNotification *)note {
+    (void)note;
+    if (!pendingAccess) return;
+    if (penNeedsRefresh(&pendingAccess,missingPenAccess())) [self reopenForAccess:nil];
+    else [self updateAccessButton];
+}
+- (void)reopenForAccess:(id)sender {
+    (void)sender;
+    if (reopening) return;
+    if (penInput.buttons) {motionDetail.stringValue=@"请松开笔键后再重新载入权限。";return;}
+    reopening=YES;
+    NSTask *task=[NSTask new];
+    task.executableURL=[NSURL fileURLWithPath:@"/usr/bin/open"];
+    task.arguments=@[@"-n",NSBundle.mainBundle.bundlePath,@"--args",@"--permission-reopen"];
+    if ([task launchAndReturnError:NULL]) [NSApp terminate:nil];
+    else {reopening=NO;motionDetail.stringValue=@"重新打开失败，请从菜单栏退出再打开 Xiaomi Pen。";}
 }
 - (void)changeMotion:(id)sender {
     unsigned units=sender==scrollSpeed?pen_motion_slider_units(scrollSpeed.doubleValue):
         (unsigned)(speedInput.doubleValue*100.0+0.5);
     if(units>5000){motionDetail.stringValue=@"灵敏度请输入 0～50，最多两位小数。";return;}
-    unsigned options=pen_motion_pack_v3(units,(unsigned)stabilization.indexOfSelectedItem,
+    BOOL dual = penInput.localKeys && keyActionFocus.indexOfSelectedItem == PEN_KEY_MODE_COUNT;
+    unsigned options=pen_motion_pack_v3(units,penInput.localKeys ? ((penInput.options>>13)&3) : (unsigned)stabilization.indexOfSelectedItem,
         (unsigned)scrollDirection.indexOfSelectedItem,(unsigned)keyActionA.indexOfSelectedItem,
-        (unsigned)keyActionB.indexOfSelectedItem,(unsigned)keyActionFocus.indexOfSelectedItem);
-    if(pen_motion_valid(options) && sysctlbyname("kern.unixnu_pen_motion",NULL,NULL,&options,sizeof options)==0) {
+        (unsigned)keyActionB.indexOfSelectedItem,dual ? pen_motion_key_mode(penInput.options,2) :
+        (unsigned)keyActionFocus.indexOfSelectedItem);
+    if(pen_motion_valid(options) && (penInput.localKeys || sysctlbyname("kern.unixnu_pen_motion",NULL,NULL,&options,sizeof options)==0)) {
+        penInput.options = options;
+        if (penInput.localKeys) {
+            penInput.dualFocus = dual;
+            penSyncMap();
+            [[NSUserDefaults standardUserDefaults] setBool:dual forKey:@"PenDualFocus"];
+        }
         [[NSUserDefaults standardUserDefaults] setInteger:options forKey:@"PenMotionOptionsV3"];
         speedInput.stringValue=[NSString stringWithFormat:@"%.2f",units/100.0];
         scrollSpeed.doubleValue=pen_motion_slider_position(units);
-        motionDetail.stringValue=@"已保存；松开按键后立即生效，无需辅助功能权限。";
+        motionDetail.stringValue=penInput.localKeys?@"已保存，下一次按下时生效。请保持应用运行。":@"已保存；松开按键后立即生效，无需辅助功能权限。";
     } else motionDetail.stringValue=@"设置未生效，请检查配套内核；未保存此次修改。";
 }
 - (void)toggleDockNotice:(NSButton *)sender {
@@ -592,7 +682,9 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     NSDictionary *safe=@{@"appVersion":@"0.7",@"connection":penHidAttached(targetAddress)?@"hid_connected":identityPaired?@"paired":@"waiting",
         @"pairedIdentityKnown":@(identityPaired),@"hidAttached":@(penHidAttached(targetAddress)),
         @"powerStateAvailable":@(power.count>0),@"powerErrors":@(number(power,@"Errors")),
-        @"pressureServiceFresh":@(pressure.count>0),@"pressureServiceRunning":pressure[@"running"]?:@NO,
+        @"pressureServiceFresh":@(number(pressure,@"last_report_ms") && nowMs()-number(pressure,@"last_report_ms")<=500),
+        @"localKeys":@(penInput.localKeys), @"localPressure":@(penInput.localPressure),
+        @"keyAccessDenied":@(penInput.denied),@"pressureServiceRunning":pressure[@"running"]?:@NO,
         @"reports":pressure[@"reports"]?:@0,@"bridgeError":pressure[@"bridge_error"]?:@0};
     NSData *data=[NSJSONSerialization dataWithJSONObject:safe options:NSJSONWritingPrettyPrinted error:NULL];
     NSPasteboard *clipboard=[NSPasteboard generalPasteboard];[clipboard clearContents];
@@ -619,6 +711,7 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
 }
 - (void)quit:(id)sender { (void)sender; [self cleanup]; [NSApp terminate:nil]; }
 - (void)cleanup {
+    penStop();
     powerNotifyActive=NO;
     if(powerInterest){IOObjectRelease(powerInterest);powerInterest=IO_OBJECT_NULL;}
     if(powerNotifyPort){IONotificationPortDestroy(powerNotifyPort);powerNotifyPort=NULL;}
@@ -738,6 +831,14 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
         (long)type, identity, response);
 }
 - (void)tick {
+    if (penInput.manager && !penInput.opened && CGPreflightListenEventAccess()) {
+        static BOOL retried;
+        if (!retried) {
+            retried = YES;
+            penStop();
+            penStart();
+        }
+    }
     if (stopping) { [self cleanup]; if (NSApp) [NSApp terminate:nil]; return; }
     const BOOL panelVisible=controlWindow.isVisible && !controlWindow.miniaturized;
     if(item && !panelVisible && nextPollMs>nowMs())return;
@@ -899,37 +1000,58 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
         [NSString stringWithFormat:@" %llu%%",(unsigned long long)number(snapshot,@"Soc")]:@"";
     if(![item.button.title isEqual:menuTitle])item.button.title=menuTitle;
     if(!panelVisible)return; // No offscreen labels, progress or layout work.
+    [self updateAccessButton];
     if(![connectionDetail.stringValue isEqual:state])connectionDetail.stringValue=state;
     NSString *service=@"内核触控笔驱动未启用（需启动参数 touch-pen=1）。";
     if(health.count) {
         const BOOL kernelIntake=number(health,@"kernel_intake")!=0;
-        if(number(health,@"bridge_error"))service=@"内核遥测暂不可用。";
+        if (penInput.denied) service=@"无法发送按键，请在设备控制和数据访问中允许 Xiaomi Pen。";
+        else if (penInput.localPressure) service=!penInput.opened?@"HID 打开失败，请检查输入监控权限并重新打开应用。":
+            penInput.reports?@"正在从手写笔 HID 读取输入。":@"等待 HID 报告，请连接手写笔并检查输入监控权限。";
+        else if(number(health,@"bridge_error"))service=@"内核遥测暂不可用。";
         else if(kernelIntake)service=number(health,@"reports")?@"内核直收笔压与按键运行中（无需后台服务）。":@"内核直收已就绪，等待笔输入（无需后台服务）。";
         else service=number(health,@"reports")?@"笔压服务正在接收输入。":@"笔压服务已就绪，等待笔输入。";
     }
     if(![serviceDetail.stringValue isEqual:service])serviceDetail.stringValue=service;
     panelText(batteryDetail,socKnown?[NSString stringWithFormat:@"电量  %llu%%",(unsigned long long)number(snapshot,@"Soc")]:@"电量  取下后可能暂不可读，放回磁吸处可刷新。");
     panelText(placementDetail,placementRow.title?:@"磁吸状态未知");
+    [self renderInput:health];
+}
+- (void)refreshInput {
+    penFocusTick(nowMs());
+    penScroll();
+    if (controlWindow.isVisible && !controlWindow.miniaturized) [self renderInput:pressureSnapshot()];
+}
+- (void)renderInput:(NSDictionary *)health {
+    uint64_t now=nowMs();
+    unsigned maximum=(unsigned)number(health,@"maximum") ?: 8191;
+    if (pressureBar.maxValue != maximum) pressureBar.maxValue=maximum;
     uint64_t reportTime=number(health,@"last_report_ms");
     unsigned pressure=reportTime && now>=reportTime && now-reportTime<=500 && number(health,@"running")?(unsigned)number(health,@"pressure"):0;
     if(pressureBar.doubleValue!=pressure)pressureBar.doubleValue=pressure;
-    panelText(pressureValue,health.count?[NSString stringWithFormat:@"%u / 8191",pressure]:@"等待笔压服务");
-    unsigned buttonMask=(unsigned)number(health,@"buttons");
+    panelText(pressureValue,health.count?[NSString stringWithFormat:@"%u / %u   %.1f%%",pressure,maximum,100.0*pressure/maximum]:@"等待笔压服务");
+    unsigned buttonMask=penInput.localKeys ? penInput.buttons : (unsigned)number(health,@"buttons");
     panelText(buttonDetail,health.count?[NSString stringWithFormat:@"侧键 A（笔尖）：%@   侧键 B（笔尾）：%@   焦点键：%@",
-        buttonMask&1?@"按下":@"松开",buttonMask&2?@"按下":@"松开",buttonMask&4?@"按下":@"松开"]:@"按键输入：等待服务");
+        buttonMask&1?@"按下":@"松开",buttonMask&2?@"按下":@"松开",penInput.airActive?@"隔空移动":buttonMask&4?@"按下":@"松开"]:@"按键输入：等待服务");
 }
 @end
 int main(int argc, const char **argv) { @autoreleasepool {
     BOOL menu = argc==1, automatic = argc==1, once = NO, probe = NO, openWindow=argc==1;
+    BOOL permissionReopen=NO;
     NSString *previewPath=nil;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--status")) once = YES;
         else if (!strcmp(argv[i], "--probe-api")) probe = YES;
         else if (!strcmp(argv[i], "--auto")) automatic = YES;
+        else if (!strcmp(argv[i], "--permission-reopen")) permissionReopen=menu=automatic=openWindow=YES;
+        else if (!strcmp(argv[i], "--input-test")) {
+            menu = automatic = openWindow = YES;
+            penTest.until = nowMs() + 180000;
+        }
         else if (!strcmp(argv[i], "--menu")) { menu = YES; automatic = YES; }
         else if (!strcmp(argv[i], "--render-preview") && i+1<argc) previewPath=[NSString stringWithUTF8String:argv[++i]];
         else if (!strcmp(argv[i], "--watch")) { /* observation only unless --auto */ }
-        else { fprintf(stderr, "Usage: xiaomi-pen-status --status | --probe-api | --watch [--auto] | --menu\n"); return 64; }
+        else { fprintf(stderr, "Usage: xiaomi-pen-status --status | --probe-api | --watch [--auto] | --menu | --input-test\n"); return 64; }
     }
     if(previewPath) {
         [NSApplication sharedApplication];[NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -971,6 +1093,10 @@ int main(int argc, const char **argv) { @autoreleasepool {
         return probe ? ([result[@"apiCompatible"] boolValue] ? 0 : 2) : ([result[@"snapshot"] count] ? 0 : 2);
     }
     int lock = automatic ? instanceLock() : -1;
+    for (int i=0; permissionReopen && lock<0 && i<60; ++i) {
+        usleep(50000);
+        lock=instanceLock();
+    }
     if (automatic && lock < 0) {
         if(openWindow) {[[NSDistributedNotificationCenter defaultCenter] postNotificationName:@"org.unixnu.xiaomi-pen-status.show" object:nil];return 0;}
         fprintf(stderr, "xiaomi-pen-status: another connector is running or session lock unavailable\n"); return 73;
@@ -981,10 +1107,27 @@ int main(int argc, const char **argv) { @autoreleasepool {
     if (menu) NSApp.delegate = status;
     [status tick];
     if(openWindow)[status showSettings:nil];
-    NSTimer *timer = [NSTimer timerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) { (void)t; [status tick]; }];
+    if(permissionReopen) [status showAccessPane];
+    NSTimer *timer = [NSTimer timerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) {
+        (void)t; [status tick]; penSyncMap();
+        if (penTest.until) {
+            fprintf(stderr, "pen-test open=%d listen=%d post=%d samples=%u minPositive=%u peak=%u down=%u up=%u posted=%u r1xy=%u moves=%u taps=%u holds=%u\n",
+                penInput.opened, CGPreflightListenEventAccess(), CGPreflightPostEventAccess(),
+                penTest.samples, penTest.lightest, penTest.peak, penTest.pressed, penTest.released, penTest.posted,
+                penTest.relative, penTest.moves, penTest.taps, penTest.holds);
+            if (nowMs() >= penTest.until) penTest.until = 0;
+        }
+    }];
     timer.tolerance=0.25;
     [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
-    if (menu) [NSApp run];
+    if (menu) {
+        NSTimer *inputTimer=[NSTimer timerWithTimeInterval:1.0/30 repeats:YES block:^(NSTimer *t) {
+            (void)t; [status refreshInput];
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:inputTimer forMode:NSRunLoopCommonModes];
+        [NSApp run];
+        [inputTimer invalidate];
+    }
     else while (!stopping) [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.25]];
     [timer invalidate]; [status cleanup]; if (lock >= 0) close(lock); return 0;
 } }
