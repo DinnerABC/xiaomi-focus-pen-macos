@@ -31,27 +31,48 @@ else
 fi
 "$candidate/$exe" --probe-api
 [[ "$action" != --check ]] || exit 0
-[[ $(stat -f %Su /dev/console) == "$(id -un)" && -w /Applications ]]
-stage=$(mktemp -d /Applications/.pen-update.XXXXXX)
-trap 'rm -rf "$stage/new.app"; rmdir "$stage" 2>/dev/null || true' EXIT
-ditto "$candidate" "$stage/new.app"
-codesign --verify --strict --deep "-R=$next" "$stage/new.app"
-# Only stop this specific application, never the old system daemon.
+[[ $(stat -f %Su /dev/console) == "$(id -un)" && $(id -u) != 0 ]]
+# An administrator-writable /Applications may still protect a root-owned
+# bundle from renames. Prepare the staging directory before stopping the UI.
+admin=(/usr/bin/env)
+if [[ $(stat -f %u "$app") == 0 || ! -w /Applications ]]; then
+    sudo -n /usr/bin/true 2>/dev/null || sudo -v
+    admin=(sudo -n)
+fi
+stage=$("${admin[@]}" mktemp -d /Applications/.pen-update.XXXXXX)
+cleanup() {
+    "${admin[@]}" rm -rf "$stage/new.app"
+    "${admin[@]}" rmdir "$stage" 2>/dev/null || true
+}
+trap cleanup EXIT
+"${admin[@]}" ditto "$candidate" "$stage/new.app"
+if [[ ${admin[0]} == sudo ]]; then
+    sudo -n chown -R root:admin "$stage/new.app"
+    sudo -n chmod -R a+rX "$stage/new.app"
+fi
+"${admin[@]}" codesign --verify --strict --deep "-R=$next" "$stage/new.app"
 pattern='^(/System/Volumes/Data)?/Applications/Xiaomi Pen[.]app/Contents/MacOS/xiaomi-pen-status( |$)'
-pkill -TERM -U "$(id -u)" -f "$pattern" || true
-for n in {1..40}; do
-    pgrep -U "$(id -u)" -f "$pattern" >/dev/null || break
-    sleep 0.1
-done
-if pgrep -U "$(id -u)" -f "$pattern" >/dev/null; then exit 1; fi
-mv "$app" "$stage/previous.app"
-if mv "$stage/new.app" "$app" && open "$app" && sleep 3 && pgrep -U "$(id -u)" -f "$pattern" >/dev/null; then
+running() { pgrep -U "$(id -u)" -f "$pattern" >/dev/null; }
+if running; then
+    pkill -TERM -U "$(id -u)" -f "$pattern" || true
+    for n in {1..40}; do
+        running || break
+        sleep 0.1
+    done
+    if running; then exit 1; fi
+fi
+if ! "${admin[@]}" mv "$app" "$stage/previous.app"; then
+    open "$app"
+    exit 1
+fi
+if "${admin[@]}" mv "$stage/new.app" "$app" &&
+   codesign --verify --strict --deep "-R=$next" "$app" &&
+   open "$app" && sleep 3 && running; then
     echo "Updated. Verified running process."
-    # A root-owned previous bundle may require admin cleanup.
-    rm -rf "$stage/previous.app" 2>/dev/null || echo "Cleanup required: $stage/previous.app"
+    "${admin[@]}" rm -rf "$stage/previous.app"
 else
-    if [[ -d "$app" ]]; then mv "$app" "$stage/new.app"; fi
-    mv "$stage/previous.app" "$app"
+    if [[ -d "$app" ]]; then "${admin[@]}" mv "$app" "$stage/new.app"; fi
+    "${admin[@]}" mv "$stage/previous.app" "$app"
     open "$app"
     exit 1
 fi
