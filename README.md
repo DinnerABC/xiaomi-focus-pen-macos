@@ -22,108 +22,24 @@ python3 scripts/build.py --target arm64e-apple-macos27.0
 ### 在平板上使用
 
 1. 将生成的 `dist/Xiaomi Pen.app` 整包复制到平板的“应用程序”。在开发用 Mac 上加 `--install` 会安装到这台 Mac，不能远程安装到平板。
-2. 在平板的蓝牙设置里连接手写笔，打开 Xiaomi Pen。按提示允许蓝牙，在“操作与按键”里依次开启“输入监控”和“设备控制和数据访问”。若授权后状态未刷新，点“重新载入权限”。
+2. 在平板的蓝牙设置里连接手写笔，打开 Xiaomi Pen。按提示允许蓝牙，在“权限设置”点击各行的“前往开启”。返回后点“重新检查权限”，必要时应用会重开一次。“开始使用”返回设备页，不会代替系统授权。
 3. 保持菜单栏应用运行。默认侧键 A 按住移动滚动，侧键 B 向上翻页。焦点键短按左击，按住 320 毫秒进入隔空移动。已有用户设置优先。需要登录自动启动时，可在系统登录项添加 App，已有启动项的设备无需重复添加。
-4. 后续更新先运行 `git pull --ff-only`，再使用同一台 Mac 和同一签名重新构建。将新版 App 和 `scripts/update-tablet.sh` 传到平板的临时目录，参照下方升级说明操作。升级脚本要求已有安装，首次安装直接复制即可。
+4. 后续更新先运行 `git pull --ff-only`，再使用同一台 Mac 和同一签名重新构建。将新版 App 和 `scripts/update-tablet.sh` 传到平板的临时目录，参照[更新说明](docs/usage.md#keeping-permissions-across-updates)操作。升级脚本要求已有安装，首次安装直接复制即可。
 
-## Focus Pen input
+## 权限设置
 
-The sheng driver owns stylus coordinates, digitizer pressure, tilt and filtering.
-The companion displays pressure and remaps keys while it runs in menu mode.
-It does not inject a second pen stream or change drawing-app pressure curves.
+| 权限 | 作用 |
+| --- | --- |
+| 蓝牙 | 发现并连接触控笔。授权状态与当前是否连接分开显示。 |
+| 输入监控 | 读取触控笔的压力和按键报告。 |
+| 设备控制和数据访问 | 发送鼠标点击及快捷键。光标能移动也可能缺少这项权限。 |
 
-On the current sheng tree the app opens a shared IOHIDManager for Xiaomi VID
-0x0022 and PID 0x4d80 or 0x4d81. Report 5 supplies little-endian pressure
-(M80p 4095, P81c 16383 full scale). The panel refreshes at 30 Hz and clears
-pressure after 500 ms without a sample. Report 2 supplies Page Down, Page Up
-and F19. The first reporting pen owns the session until removal.
+绿色表示已允许，橙色表示需要处理，灰色表示当前内核已接管相应功能。拒绝某项后仍可使用其余功能。
 
-In the settings window, grant Input Monitoring for HID access and Accessibility
-for synthetic shortcuts and mouse events if requested, then quit and reopen.
-Keep the menu app running. A, B and Focus default to hold-to-scroll, Page Up
-and dual focus on the current standalone path. The new Focus menu setting
-defaults to left-click on release before 320 ms, then air movement on hold.
-Choose a different Focus action to disable it. The old V2/V3 mapping stays
-available independently. M80p Report 1 provides signed X/Y if emitted.
-The app defers to observed native cursor movement and otherwise posts relative
-motion. It never enables kernel hover. Physical off-screen support depends
-on the pen sending movement reports. Each menu offers
-13 actions, including disabled, original key, right/middle hold, screenshot,
-undo/redo, copy/paste and E/B. Letter shortcuts use US physical key positions.
-A mapping change applies on the next press. Shared mouse holds release on
-the last key up, device removal or normal quit.
+## Documentation
 
-Scrolling follows vertical cursor movement during recent pen reports.
-It does not suppress native tip dragging or enable hover. The app suppresses remapped keys on the M80p BLE service using UserKeyMapping
-and restores its saved map on exit if no one else has changed it. Native keys
-pass through without a second synthetic keystroke.
-Verify on hardware with a light-to-heavy stroke, lift, each key and a disconnect
-during a hold. Confirm drawing-app response separately from the panel.
+- [Build, permissions and upgrades](docs/usage.md) · English setup instructions
+- [代码归属、历史版本与验证](docs/maintenance.md) · Driver boundaries and preserved tuning
+- [Upstream sources](UPSTREAM.json) · [License texts](licenses/)
 
-## Optional kernel interfaces
-
-The app uses ShengBattery → ShengPenState for magnetic dock and battery status.
-If available, kern.unixnu_pen_ble_state supplies telemetry. A kernel with
-kern.unixnu_pen_motion retains key ownership to avoid duplicate events.
-These two sysctls are absent from the active sheng charge-budget tree.
-
-## Build & Install
-
-No root daemon is built or required. Standalone signatures use only the public
-Bluetooth entitlement. Pair in System Settings if private pairing services
-are unavailable. For a three-minute input check, launch the app once with
-`--input-test` while no other instance is running. The diagnostic prints
-HID open state, permission preflights, cumulative pressure sample count,
-peak pressure, key down/up masks (A=1, B=2, Focus=4) and posted event count
-to stderr. Posting does not prove that another app acted on the event.
-
-```sh
-# Once on the signing Mac, if no identity is configured
-python3 scripts/setup-signing.py
-
-# Build Xiaomi Pen.app into ./dist/Xiaomi Pen.app
-python3 scripts/build.py
-
-# Build and install into /Applications/Xiaomi Pen.app + ~/Library/LaunchAgents
-python3 scripts/build.py --install
-
-# Uninstall
-python3 scripts/build.py --uninstall
-
-# Run host unit tests and build verification
-python3 scripts/check-host.py
-```
-
-If building on a Mac for a target requiring `arm64e`, pass `--target arm64e-apple-macos27.0`.
-
-## Keeping permissions across updates
-
-The setup script creates a non-exportable local code signing identity in
-the Mac login keychain. The public fingerprint is pinned in
-`~/Library/Application Support/Xiaomi Pen/signing.sha1`. Keep the original
-signing Mac and keychain. A lost key or new certificate may require fresh
-consent. The script does not install a trusted root or edit privacy databases.
-Use `--sign -` only for disposable builds. Do not deploy them over a working app.
-
-Use `--check-against "/path/to/previous/Xiaomi Pen.app"` to verify both
-designated requirements. The first migration from a CDHash-only signature
-requires fresh confirmation if macOS asks. On the tablet, stage a verified
-copy outside /Applications and run the following as the desktop user:
-
-```sh
-bash scripts/update-tablet.sh "/path/to/staged/Xiaomi Pen.app" --check
-# Only for the first move from ad-hoc, after checking the certificate pin
-bash scripts/update-tablet.sh "/path/to/staged/Xiaomi Pen.app" --migrate
-# Subsequent updates with the same signing identity
-bash scripts/update-tablet.sh "/path/to/staged/Xiaomi Pen.app" --update
-```
-
-The tablet updater does not register a second LaunchAgent. Leave the existing
-system agent in place. On the first launch use the controls tab to open each
-missing privacy setting. Returning to the app after an explicit permission
-request may relaunch it once to clear stale preflight results. Use the reload
-button if you granted access outside the app. Only macOS can grant consent.
-
-## Licenses & Provenance
-
-See [UPSTREAM.json](UPSTREAM.json) and [licenses/](licenses/) (`GPL-2.0` / `Apache-2.0`).
+This independent companion is distributed as source only. Build and sign it on your own Mac.
