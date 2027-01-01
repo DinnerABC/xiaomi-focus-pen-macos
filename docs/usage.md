@@ -39,8 +39,9 @@ available independently. M80p Report 1 provides signed X/Y if emitted.
 The app defers to observed native cursor movement and otherwise posts relative
 motion. It never enables kernel hover. Physical off-screen support depends
 on the pen sending movement reports. Each menu offers
-13 actions, including disabled, original key, right/middle hold, screenshot,
-undo/redo, copy/paste and E/B. Letter shortcuts use US physical key positions.
+15 actions in standalone mode, including disabled, original key, right/middle
+hold, screenshot, undo/redo, copy/paste, E/B, and scroll wheel up/down (tap or
+hold to repeat, respecting the scroll direction switch). Letter shortcuts use US physical key positions.
 A mapping change applies on the next press. Shared mouse holds release on
 the last key up, device removal or normal quit.
 

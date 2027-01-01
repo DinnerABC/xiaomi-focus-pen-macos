@@ -3,7 +3,7 @@
 #include <assert.h>
 static unsigned sent;
 static CGEventType lastType;
-static int64_t lastCode;
+static int64_t lastCode, lastWheel;
 static CGEventFlags lastFlags;
 static bool allowPost;
 static void recordEvent(CGEventTapLocation tap, CGEventRef event) {
@@ -11,6 +11,8 @@ static void recordEvent(CGEventTapLocation tap, CGEventRef event) {
     ++sent;
     lastType = CGEventGetType(event);
     lastCode = CGEventGetIntegerValueField(event,kCGKeyboardEventKeycode);
+    lastWheel = lastType == kCGEventScrollWheel
+        ? CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1) : 0;
     lastFlags = CGEventGetFlags(event);
 }
 #define CGEventPost recordEvent
@@ -187,7 +189,17 @@ static void testForgottenPeer(void) {
     [s setValue:peer forKey:@"target"];[s setValue:@YES forKey:@"ownsConnection"];
     [s centralManager:(id)central didConnectPeripheral:(id)peer];
     assert(agent.pairRequests==0 && ![[s valueForKey:@"pairingPending"] boolValue]);
-    puts("PASS actual forgot-peer tick/connect/pair callback: stale cache cannot request old profile; undocked forget never pairs; fresh arbitrary docked PMIC identities receive native type-0 consent; no Bluetooth session");
+    // Standalone mode (no private Bluetooth pairing entitlements): an exact-address
+    // BLE HID device while docked must report connected and never start scanning.
+    agent=[PairingFixture new];s=consentStatus(agent);
+    central=[s valueForKey:@"central"];bluetooth=[BluetoothFixture new];
+    [s setValue:bluetooth forKey:@"bluetooth"];[s setValue:nil forKey:@"target"];
+    s.fixtureHidAttached=YES;
+    [s setValue:@NO forKey:@"ownsConnection"];[s setValue:@NO forKey:@"pairingPending"];
+    p=(PenConnectionPolicy){.address=0x123456789abcULL,.sequence=2,.stable=2,.has_identity=1,.was_docked=1};
+    setPolicy(s,p);penInput.localKeys=YES;[s tick];penInput.localKeys=NO;
+    assert(central.scans==0 && central.connections==0 && [[s valueForKey:@"identityPaired"] boolValue]);
+    puts("PASS actual forgot-peer tick/connect/pair callback: stale cache cannot request old profile; undocked forget never pairs; standalone HID avoids scan loop; fresh arbitrary docked PMIC identities receive native type-0 consent; no Bluetooth session");
 }
 static void testDockNoticeParsing(void) {
     NSDictionary *d=@{@"Version":@1,@"ValidMask":@((1u<<5)|(1u<<6)),@"Sequence":@1,@"SampleTimeMs":@1000,@"Hall3":@0,@"Hall4":@1};
@@ -253,14 +265,43 @@ static void testButtonActions(void) {
     penInput.firstDelta = penInput.focusStart + 321;
     penInput.dx = 8;
     penFocusTick(penInput.focusStart + 360);
-    assert(sent == 9 && lastType == kCGEventMouseMoved);
+    assert(sent == 9 && lastType == kCGEventMouseMoved && penInput.motionProbed);
+    // Subsequent deltas dispatch immediately without waiting another 35 ms.
+    penInput.dx = 4;
+    penFocusTick(penInput.focusStart + 361);
+    assert(sent == 10 && lastType == kCGEventMouseMoved);
     penButtons(0);
-    assert(sent == 9 && !penInput.airActive);
+    assert(sent == 10 && !penInput.airActive && !penInput.motionProbed);
     penButtons(4);
     penRemoved(NULL,0,NULL,NULL);
-    assert(sent == 9 && !penInput.focusPending);
-    penInput.localKeys = penInput.dualFocus = NO;
+    assert(sent == 10 && !penInput.focusPending);
+    penInput.dualFocus = NO;
+    penInput.options = pen_motion_pack_v3(1000,2,0,PEN_KEY_SCROLL_DOWN,PEN_KEY_SCROLL_UP,PEN_KEY_NATIVE);
+    NSArray *wheelMap = penDesiredMap(@[],penInput.options,NO);
+    assert(wheelMap.count == 2);
+    penButtons(2); // key B -> scroll up
+    assert(sent == 11 && lastType == kCGEventScrollWheel && lastWheel == PEN_WHEEL_LINES);
+    uint64_t wheelDue = penInput.wheelNext;
+    assert(wheelDue > 0);
+    penWheelTick(wheelDue - 1);
+    assert(sent == 11);
+    penWheelTick(wheelDue);
+    assert(sent == 12 && lastType == kCGEventScrollWheel && lastWheel == PEN_WHEEL_LINES);
+    penWheelTick(wheelDue + PEN_WHEEL_REPEAT_MS);
+    assert(sent == 13 && lastWheel == PEN_WHEEL_LINES);
+    penButtons(3); // both up and down held -> stop repeating
+    assert(sent == 14 && lastType == kCGEventScrollWheel && lastWheel == -PEN_WHEEL_LINES);
+    penWheelTick(penInput.wheelNext + PEN_WHEEL_REPEAT_MS);
+    assert(sent == 14 && !penInput.wheelNext);
+    penButtons(0);
+    penInput.options = pen_motion_pack_v3(1000,2,1,PEN_KEY_SCROLL_DOWN,PEN_KEY_SCROLL_UP,PEN_KEY_NATIVE);
+    penButtons(2); // reversed scroll up -> negative wheel delta
+    assert(sent == 15 && lastType == kCGEventScrollWheel && lastWheel == -PEN_WHEEL_LINES);
+    penRemoved(NULL,0,NULL,NULL);
+    assert(!penInput.wheelNext && !penInput.buttons);
+    penInput.localKeys = NO;
     puts("PASS focus tap, hold threshold, motion, release and disconnect");
+    puts("PASS wheel up/down tap, hold repeat, reverse direction and disconnect");
     puts("PASS simulated key dispatch, denied access, repeats, remap, shared hold, removal and kernel ownership");
 }
 int main(void) {

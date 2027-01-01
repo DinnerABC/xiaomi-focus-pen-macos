@@ -15,8 +15,8 @@ static struct {
     unsigned options, pressure, maximum, buttons, held[3];
     uint64_t sampled, reports;
     BOOL localKeys, localPressure, opened, denied;
-    BOOL dualFocus, focusPending, airActive, nativeMotion;
-    uint64_t focusStart, firstDelta;
+    BOOL dualFocus, focusPending, airActive, nativeMotion, motionProbed;
+    uint64_t focusStart, firstDelta, wheelNext;
     int dx, dy;
     CGPoint anchor;
     CGPoint origin;
@@ -61,9 +61,30 @@ static BOOL penHolding(unsigned mode) {
     return NO;
 }
 
+#define PEN_WHEEL_LINES      3
+#define PEN_WHEEL_DELAY_MS   260u
+#define PEN_WHEEL_REPEAT_MS  80u
+
+static void penWheelStep(unsigned mode) {
+    if (mode != PEN_KEY_SCROLL_UP && mode != PEN_KEY_SCROLL_DOWN) return;
+    int32_t lines = mode == PEN_KEY_SCROLL_UP ? PEN_WHEEL_LINES : -PEN_WHEEL_LINES;
+    if (penInput.options & 32768u) lines = -lines;
+    penPost(CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 1, lines));
+}
+
+static void penWheelTick(uint64_t now) {
+    BOOL up = penHolding(PEN_KEY_SCROLL_UP);
+    BOOL down = penHolding(PEN_KEY_SCROLL_DOWN);
+    if (up == down) { penInput.wheelNext = 0; return; }
+    if (!penInput.wheelNext || now < penInput.wheelNext) return;
+    if (!CGPreflightPostEventAccess()) { penInput.denied = YES; penInput.wheelNext = 0; return; }
+    penWheelStep(up ? PEN_KEY_SCROLL_UP : PEN_KEY_SCROLL_DOWN);
+    penInput.wheelNext = now + PEN_WHEEL_REPEAT_MS;
+}
+
 // This mode is local to the app. Never send its menu index to a V3 kernel.
 static void penCancelFocus(void) {
-    penInput.focusPending = penInput.airActive = penInput.nativeMotion = NO;
+    penInput.focusPending = penInput.airActive = penInput.nativeMotion = penInput.motionProbed = NO;
     penInput.firstDelta = 0;
     penInput.dx = penInput.dy = 0;
 }
@@ -72,15 +93,21 @@ static void penFocusTick(uint64_t now) {
     if (!penInput.focusPending || now - penInput.focusStart < PEN_FOCUS_HOLD_MS) return;
     if (!penInput.airActive) {
         penInput.airActive = YES;
+        penInput.motionProbed = NO;
         penInput.anchor = penCursor();
         if (penTest.until) ++penTest.holds;
     }
-    if (!penInput.firstDelta || now - penInput.firstDelta < 35) return;
-    CGPoint point = penCursor();
-    // A native HID mouse service may already have moved the pointer. In that
-    // case leave the rest of this hold to macOS instead of doubling the delta.
-    if (!CGPointEqualToPoint(point, penInput.anchor)) penInput.nativeMotion = YES;
-    if (!penInput.nativeMotion && (penInput.dx || penInput.dy)) {
+    if (!penInput.dx && !penInput.dy) return;
+    if (!penInput.motionProbed) {
+        if (!penInput.firstDelta || now - penInput.firstDelta < 35) return;
+        CGPoint point = penCursor();
+        // A native HID mouse service may already have moved the pointer. In that
+        // case leave the rest of this hold to macOS instead of doubling the delta.
+        if (!CGPointEqualToPoint(point, penInput.anchor)) penInput.nativeMotion = YES;
+        penInput.motionProbed = YES;
+    }
+    if (!penInput.nativeMotion) {
+        CGPoint point = penCursor();
         point.x += penInput.dx;
         point.y += penInput.dy;
         CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, point, kCGMouseButtonLeft);
@@ -90,9 +117,8 @@ static void penFocusTick(uint64_t now) {
             penPost(move);
             if (penTest.until) ++penTest.moves;
         }
+        penInput.anchor = point;
     }
-    penInput.anchor = point;
-    penInput.firstDelta = 0;
     penInput.dx = penInput.dy = 0;
 }
 
@@ -142,7 +168,8 @@ static void penButtons(unsigned mask) {
             BOOL shared = penHolding(mode);
             penInput.held[i] = mode + 1; // Keep the original action until release.
             if (shared && (mode == PEN_KEY_SCROLL || mode == PEN_KEY_RIGHT_CLICK ||
-                           mode == PEN_KEY_MIDDLE_CLICK)) continue;
+                           mode == PEN_KEY_MIDDLE_CLICK || mode == PEN_KEY_SCROLL_UP ||
+                           mode == PEN_KEY_SCROLL_DOWN)) continue;
         } else {
             if (!penInput.held[i]) continue;
             mode = penInput.held[i] - 1;
@@ -158,6 +185,13 @@ static void penButtons(unsigned mask) {
         } else if (down && mode == PEN_KEY_SCROLL) {
             penInput.origin = penCursor();
             penInput.remainder = 0;
+        } else if (mode == PEN_KEY_SCROLL_UP || mode == PEN_KEY_SCROLL_DOWN) {
+            if (down) {
+                penWheelStep(mode);
+                penInput.wheelNext = nowMs() + PEN_WHEEL_DELAY_MS;
+            } else if (!penHolding(PEN_KEY_SCROLL_UP) && !penHolding(PEN_KEY_SCROLL_DOWN)) {
+                penInput.wheelNext = 0;
+            }
         } else if (down) penShortcut(mode);
     }
 }
@@ -180,6 +214,7 @@ static void penRemoved(void *context, IOReturn result, void *sender, IOHIDDevice
     (void)context; (void)result; (void)sender;
     if (device != penInput.source) return;
     penCancelFocus();
+    penInput.wheelNext = 0;
     penButtons(0);
     penInput.source = NULL;
     penInput.sampled = penInput.reports = penInput.pressure = 0;
@@ -203,6 +238,7 @@ static void penReport(void *context, IOReturn result, void *sender, IOHIDReportT
         if (!penInput.firstDelta) penInput.firstDelta = now;
         penInput.dx += dx;
         penInput.dy += dy;
+        if (penInput.motionProbed) penFocusTick(now);
         return;
     }
     unsigned value;
@@ -227,12 +263,18 @@ static void penReport(void *context, IOReturn result, void *sender, IOHIDReportT
     }
 }
 
+static void penMatched(void *context, IOReturn result, void *sender, IOHIDDeviceRef device) {
+    (void)context; (void)result; (void)sender; (void)device;
+    penSyncMap();
+}
+
 static void penStart(void) {
     penInput.manager = IOHIDManagerCreate(NULL, kIOHIDOptionsTypeNone);
     if (!penInput.manager) return;
     NSArray *matches = @[@{ @kIOHIDVendorIDKey:@0x22, @kIOHIDProductIDKey:@0x4d80 },
                          @{ @kIOHIDVendorIDKey:@0x22, @kIOHIDProductIDKey:@0x4d81 }];
     IOHIDManagerSetDeviceMatchingMultiple(penInput.manager, (__bridge CFArrayRef)matches);
+    IOHIDManagerRegisterDeviceMatchingCallback(penInput.manager, penMatched, NULL);
     IOHIDManagerRegisterInputReportCallback(penInput.manager, penReport, NULL);
     IOHIDManagerRegisterDeviceRemovalCallback(penInput.manager, penRemoved, NULL);
     IOHIDManagerScheduleWithRunLoop(penInput.manager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
@@ -243,7 +285,6 @@ static void penStart(void) {
 static void penStop(void) {
     if (!penInput.manager) return;
     penRestoreMap();
-    if (penServices) { CFRelease(penServices); penServices = NULL; }
     penRemoved(NULL, 0, NULL, penInput.source);
     IOHIDManagerUnscheduleFromRunLoop(penInput.manager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
     IOHIDManagerClose(penInput.manager, kIOHIDOptionsTypeNone);

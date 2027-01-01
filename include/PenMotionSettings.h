@@ -10,9 +10,9 @@
 //   V2 layout (bit 29 == 0):
 //     bits 17..18: key A (0..2), bits 19..20: key B (0..2)
 //   V3 layout (bit 29 == 1):
-//     bits 17..20: key A (0..12)
-//     bits 21..24: key B (0..12)
-//     bits 25..28: focus key (0..12)
+//     bits 17..20: key A (0..14)
+//     bits 21..24: key B (0..14)
+//     bits 25..28: focus key (0..14)
 #define PEN_MOTION_V2 65536u
 #define PEN_MOTION_V3 (1u << 29)
 #define PEN_KEY_SCROLL       0u
@@ -28,7 +28,9 @@
 #define PEN_KEY_SPOTLIGHT    10u
 #define PEN_KEY_ERASER       11u
 #define PEN_KEY_BRUSH        12u
-#define PEN_KEY_MODE_COUNT   13u
+#define PEN_KEY_SCROLL_UP    13u
+#define PEN_KEY_SCROLL_DOWN  14u
+#define PEN_KEY_MODE_COUNT   15u
 
 #define PEN_MOTION_DEFAULT (PEN_MOTION_V2 | (2u << 13) | (1u << 19) | 1000u)
 #define PEN_MOTION_DEFAULT_V3 (PEN_MOTION_V2 | PEN_MOTION_V3 | (2u << 13) | (PEN_KEY_SCROLL << 17) | (PEN_KEY_NATIVE << 21) | (PEN_KEY_SPOTLIGHT << 25) | 1000u)

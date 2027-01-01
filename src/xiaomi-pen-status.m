@@ -483,9 +483,10 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     [stabilization addItemsWithTitles:@[@"防抖关闭",@"轻度防抖",@"均衡防抖",@"较强防抖"]];
     [stabilization selectItemAtIndex:(motion>>13)&3];
     NSArray<NSString *> *(^keyTitles)(NSString *) = ^NSArray<NSString *> *(NSString *nativeTitle) {
-        return @[@"按住移动滚动",nativeTitle,@"禁用",@"按住右键",@"按住中键",
+        NSArray<NSString *> *base = @[@"按住移动滚动",nativeTitle,@"禁用",@"按住右键",@"按住中键",
                  @"区域截屏 (⌘⇧4)",@"撤销 (⌘Z)",@"重做 (⌘⇧Z)",@"复制 (⌘C)",
                  @"粘贴 (⌘V)",@"聚焦搜索 (⌘Space)",@"橡皮擦 (E)",@"画笔 (B)"];
+        return penInput.localKeys ? [base arrayByAddingObjectsFromArray:@[@"滚轮向上",@"滚轮向下"]] : base;
     };
     keyActionA=[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     keyActionB=[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
@@ -928,7 +929,11 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
         const BOOL hidAttached=in.address==targetAddress?attached:[self hasPenHid:in.address];
         // Cached identity is not a credential. Forgetting in system settings
         // must return to discovery and native pairing, even for the same pen.
-        in.paired = target && [pairing isPeerPaired:target];
+        // In standalone mode (without private Bluetooth pairing entitlements),
+        // an exact-address BLE HID device proves the system has paired and
+        // connected the pen.
+        in.paired = (target && [pairing isPeerPaired:target]) ||
+                    (penInput.localKeys && hidAttached && !pairingPending);
         // A BLE HID registry object can exist before native bonding completes.
         in.connected = hidAttached && in.paired;
         if (in.paired) identityPaired = YES;
@@ -1052,7 +1057,9 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     [self renderInput:health];
 }
 - (void)refreshInput {
-    penFocusTick(nowMs());
+    uint64_t now = nowMs();
+    penFocusTick(now);
+    penWheelTick(now);
     penScroll();
     if (controlWindow.isVisible && !controlWindow.miniaturized) [self renderInput:pressureSnapshot()];
 }

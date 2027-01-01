@@ -52,5 +52,5 @@ int main(void) {
                 assert(pen_motion_key_mode(opt,0)==a && pen_motion_key_mode(opt,1)==b &&
                        pen_motion_key_mode(opt,2)==c);
             }
-    puts("PASS pressure layouts, 8 button masks, 2197 mappings");
+    puts("PASS pressure layouts, 8 button masks, 3375 mappings");
 }

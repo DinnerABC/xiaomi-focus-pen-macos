@@ -4,7 +4,7 @@
 
 // The BLE pen exposes a mouse as its primary usage, with a keyboard collection.
 // Suppress only keys handled locally. Never map the SPI digitizer or a keyboard.
-static IOHIDEventSystemClientRef penServices;
+static IOHIDEventSystemClientRef mappedClient;
 static IOHIDServiceClientRef mappedPen;
 static NSArray *savedPenMap, *appliedPenMap;
 
@@ -28,44 +28,59 @@ static NSArray *penDesiredMap(NSArray *original, unsigned options, BOOL dual) {
 }
 
 static void penRestoreMap(void) {
-    if (!mappedPen) return;
-    if (appliedPenMap && [penServiceProperty(mappedPen,@"UserKeyMapping") isEqual:appliedPenMap])
-        IOHIDServiceClientSetProperty(mappedPen,CFSTR("UserKeyMapping"),(__bridge CFArrayRef)savedPenMap);
-    CFRelease(mappedPen);
-    mappedPen = NULL;
+    if (mappedPen) {
+        if (appliedPenMap && [penServiceProperty(mappedPen,@"UserKeyMapping") isEqual:appliedPenMap])
+            IOHIDServiceClientSetProperty(mappedPen,CFSTR("UserKeyMapping"),(__bridge CFArrayRef)savedPenMap);
+        CFRelease(mappedPen);
+        mappedPen = NULL;
+    }
+    if (mappedClient) {
+        CFRelease(mappedClient);
+        mappedClient = NULL;
+    }
     savedPenMap = appliedPenMap = nil;
 }
 
 static void penSyncMap(void) {
     if (!penInput.localKeys || !penInput.opened || penInput.buttons) return;
     if (!CGPreflightPostEventAccess()) { penRestoreMap(); return; }
-    if (!penServices) penServices = IOHIDEventSystemClientCreateSimpleClient(NULL);
-    if (!penServices) return;
-    NSArray *services = CFBridgingRelease(IOHIDEventSystemClientCopyServices(penServices));
+    // A simple client snapshots the service list at creation; recreate it so
+    // a BLE pen that sleeps and reconnects with a new RegistryID is seen.
+    // Keep the owning client alive while its IOHIDServiceClientRef is used.
+    IOHIDEventSystemClientRef client = IOHIDEventSystemClientCreateSimpleClient(NULL);
+    if (!client) return;
+    NSArray *services = CFBridgingRelease(IOHIDEventSystemClientCopyServices(client));
+    BOOL found = NO;
     for (id item in services) {
         IOHIDServiceClientRef service = (__bridge IOHIDServiceClientRef)item;
         if (![penServiceProperty(service,@"VendorID") isEqual:@0x22] ||
             ![penServiceProperty(service,@"ProductID") isEqual:@0x4d80] ||
             ![penServiceProperty(service,@"Transport") isEqual:@"Bluetooth Low Energy"] ||
             ![penServiceProperty(service,@"Product") isEqual:@"Xiaomi Focus Pen"]) continue;
-        if (mappedPen && !CFEqual(IOHIDServiceClientGetRegistryID(mappedPen),
-                                   IOHIDServiceClientGetRegistryID(service))) penRestoreMap();
+        found = YES;
+        if (mappedPen) {
+            id oldId = (__bridge id)IOHIDServiceClientGetRegistryID(mappedPen);
+            id newId = (__bridge id)IOHIDServiceClientGetRegistryID(service);
+            if (!oldId || ![oldId isEqual:newId]) penRestoreMap();
+        }
         NSArray *current = penServiceProperty(service,@"UserKeyMapping") ?: @[];
-        if (![current isKindOfClass:NSArray.class]) return;
+        if (![current isKindOfClass:NSArray.class]) break;
         if (!mappedPen) {
+            mappedClient = (IOHIDEventSystemClientRef)CFRetain(client);
             mappedPen = (IOHIDServiceClientRef)CFRetain(service);
             savedPenMap = [current copy];
         }
         if (appliedPenMap && ![current isEqual:appliedPenMap] && ![current isEqual:savedPenMap])
-            return; // Another application changed the mapping.
+            break; // Another application changed the mapping.
         NSArray *desired = penDesiredMap(savedPenMap,penInput.options,penInput.dualFocus);
-        if ([current isEqual:desired]) return;
+        if ([current isEqual:desired]) break;
         if (IOHIDServiceClientSetProperty(service,CFSTR("UserKeyMapping"),(__bridge CFArrayRef)desired) &&
             [penServiceProperty(service,@"UserKeyMapping") isEqual:desired]) {
             appliedPenMap = desired;
             fprintf(stderr,"pen-map: BLE mapping verified (%lu entries)\n",(unsigned long)desired.count);
         }
-        return;
+        break;
     }
-    penRestoreMap();
+    CFRelease(client);
+    if (!found) penRestoreMap();
 }
